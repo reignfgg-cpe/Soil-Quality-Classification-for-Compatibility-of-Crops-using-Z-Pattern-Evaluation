@@ -1,0 +1,115 @@
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+
+st.set_page_config(page_title="Soil Fertility Checker PH (Offline)", layout="centered")
+
+@st.cache_data
+def load_rules(path: str):
+    df = pd.read_csv(path)
+    # normalize texture tokens
+    df["textures"] = df["textures"].str.lower()
+    return df
+
+RULES_CSV = "soil_rules.csv"
+
+try:
+    rules = load_rules(RULES_CSV)
+except Exception as e:
+    st.error(f"Could not load {RULES_CSV}: {e}")
+    st.stop()
+
+st.title("Soil Fertility Checker PH (Offline)")
+st.write("Enter lab values, choose a crop, and get a rule-based classification + suggestions.")
+
+crop = st.selectbox("Crop", options=rules["crop"].tolist())
+
+col1, col2 = st.columns(2)
+with col1:
+    ph = st.number_input("pH (H₂O)", min_value=3.5, max_value=9.5, step=0.1, value=6.0, format="%.1f")
+    om = st.number_input("Organic Matter (%)", min_value=0.0, max_value=15.0, step=0.1, value=2.0, format="%.1f")
+    cec = st.number_input("CEC (cmol(+)/kg)", min_value=1.0, max_value=60.0, step=0.5, value=12.0, format="%.1f")
+with col2:
+    ec = st.number_input("EC / Salinity (dS/m @ 25°C)", min_value=0.0, max_value=20.0, step=0.1, value=1.0, format="%.1f")
+    texture = st.selectbox("Texture class", options=[
+        "loamy sand","sandy loam","loam","silty loam","silty clay loam","silty clay","clay loam","clay","light loam"
+    ])
+
+# Fetch thresholds for selected crop
+row = rules.loc[rules["crop"] == crop].iloc[0]
+ph_min, ph_max = row["ph_min"], row["ph_max"]
+ec_max, om_min, cec_min = row["ec_max"], row["om_min"], row["cec_min"]
+allowed_textures = [t.strip() for t in str(row["textures"]).split("|")]
+
+# Soft scoring: inside range -> 1.0, near miss -> 0.5, far -> 0.0
+def score_range(val, lo, hi, tol=0.3):
+    if lo <= val <= hi:
+        return 1.0
+    if (lo - tol) <= val <= (hi + tol):
+        return 0.5
+    return 0.0
+
+def score_max(val, max_ok, tol=0.2):
+    if val <= max_ok:
+        return 1.0
+    if val <= max_ok + tol:
+        return 0.5
+    return 0.0
+
+s_ph  = score_range(ph, ph_min, ph_max, tol=0.5)
+s_ec  = score_max(ec, ec_max, tol=0.5)
+s_om  = 1.0 if om >= om_min else (0.5 if om >= om_min*0.85 else 0.0)
+s_cec = 1.0 if cec >= cec_min else (0.5 if cec >= cec_min*0.85 else 0.0)
+s_tex = 1.0 if texture.lower() in allowed_textures else 0.5  # allow moderate if not ideal
+
+subscores = {
+    "pH": s_ph, "EC": s_ec, "OM": s_om, "CEC": s_cec, "Texture": s_tex
+}
+total = np.mean(list(subscores.values()))
+
+if total >= 0.85:
+    soil_class = "FERTILE"
+    color = "green"
+elif total >= 0.6:
+    soil_class = "MODERATE"
+    color = "orange"
+else:
+    soil_class = "INFERTILE"
+    color = "red"
+
+st.markdown(f"### Result: <span style='color:{color}'>{soil_class}</span>", unsafe_allow_html=True)
+st.progress(float(total))
+
+with st.expander("Why this result? (subscores)"):
+    st.json({k: round(v, 2) for k, v in subscores.items()})
+    st.write(f"Target ranges for **{crop}**: pH {ph_min}–{ph_max}, EC ≤ {ec_max} dS/m, OM ≥ {om_min}%, CEC ≥ {cec_min} cmol/kg, textures: {', '.join(allowed_textures)}.")
+
+# Recommendation engine (simple, advisory)
+tips = []
+if ph < ph_min - 0.2:
+    if (ph_min - ph) >= 1.0:
+        tips.append("Soil is acidic. Consider agricultural lime; recheck pH after 2–3 months.")
+    else:
+        tips.append("Slightly acidic. Apply modest liming and increase organic matter.")
+if ph > ph_max + 0.2:
+    tips.append("Soil is alkaline. Use acid-forming fertilizers cautiously; add organic matter / elemental sulfur if appropriate.")
+
+if om < om_min:
+    tips.append("Organic matter is low. Add compost/manure or plant green manures/cover crops.")
+if cec < cec_min:
+    tips.append("CEC is low. Prefer split fertilizer applications and build OM for better nutrient retention.")
+if ec > ec_max:
+    tips.append("Salinity elevated. Improve drainage/irrigation management; avoid saline water; leach salts if feasible.")
+if texture.lower() not in allowed_textures:
+    tips.append("Texture is not ideal for this crop. Ensure good drainage and adjust irrigation/fertilization practices.")
+
+st.markdown("### Recommendations")
+if tips:
+    for t in tips:
+        st.markdown(f"- {t}")
+else:
+    st.write("Looks good. Maintain balanced fertilization and monitor periodically.")
+
+st.markdown("---")
+st.caption("Educational tool. Confirm plans with local extension services and lab tests.")
